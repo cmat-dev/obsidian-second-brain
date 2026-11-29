@@ -95,6 +95,27 @@ def test_fresh4_snapshot_frontmatter_is_exempt(tmp_path):
     assert not report["findings"]
 
 
+def test_frontmatter_values_ignore_quotes_and_trailing_comments(tmp_path):
+    # The template lines in references/freshness-policy.md carry a `# ...` comment.
+    for fm in ("freshness: snapshot   # declares the note's dominant form",
+               "freshness: 'snapshot'",
+               'freshness: "snapshot"  # why'):
+        write(tmp_path, "bank/statement.md",
+              f"---\n{fm}\n---\n# July\n\nBalance: 1234 revenue this month.\n")
+        assert not lint_folder(tmp_path, today=TODAY)["findings"], fm
+
+
+def test_freshness_window_ignores_quotes_and_trailing_comments(tmp_path):
+    claim = "We currently have 5 open tickets (as of 2026-07-01).\n"
+    for fm in ("freshness-window: 14d   # overrides the default for this note",
+               "freshness-window: '14d'",
+               'freshness-window: "14d" # two weeks'):
+        write(tmp_path, "ops.md", f"---\n{fm}\n---\n{claim}")
+        assert not lint_folder(tmp_path, today=TODAY)["findings"], fm
+    write(tmp_path, "ops.md", f"---\nfreshness-window: 7d # tight\n---\n{claim}")
+    assert len(rules(lint_folder(tmp_path, today=TODAY), "FRESH-2")) == 1
+
+
 def test_past_tense_and_code_fences_are_not_current_claims(tmp_path):
     write(tmp_path, "history.md",
           "# Retro\n\nWe had 13 deals back then and reached 100 stars.\n\n"
@@ -333,3 +354,60 @@ def test_fresh3_ignores_curies_and_url_path_segments(tmp_path):
     hits = rules(report, "FRESH-3")
     assert [h["text"] for h in hits] == [
         "typed pointer 'linear:ABC-123' has no mapping in .freshness.json"]
+
+
+def test_impossible_as_of_date_is_flagged_not_a_crash(tmp_path):
+    """A stamp shaped like a date but not a real one (month 13, Feb 31, month 00) used to
+    raise ValueError and stop the whole run. Now each is a FRESH-2 warning, other notes
+    are still linted, and a real stamp on the same note is still aged."""
+    write(tmp_path, "bad.md",
+          "# Bad\n\n13 open deals (as of 2026-13-05).\n"
+          "7 open tasks (As of 2026-02-31).\n"
+          "4 open deals (as of 2026-00).\n"
+          "9 open deals (as of 2026-05-01).\n")
+    write(tmp_path, "other.md", "# Other\n\nThe pipeline has 13 open deals.\n")
+    report = lint_folder(tmp_path, today=TODAY)
+    hits = rules(report, "FRESH-2")
+    assert [(h["file"], h["line"]) for h in hits] == [
+        ("bad.md", 3), ("bad.md", 4), ("bad.md", 5), ("bad.md", 6)]
+    assert [("not a real date" in h["text"]) for h in hits] == [True, True, True, False]
+    assert [h["file"] for h in rules(report, "FRESH-1")] == ["other.md"]
+
+
+def test_fresh4_month_name_dated_heading_is_exempt(tmp_path):
+    """A decision log dated "## October 9 - ..." is history, the same as an ISO
+    heading. Matching ISO only made every entry in such a log ring FRESH-1. A
+    capitalized month with no day or year ("March forward") is not a date."""
+    write(tmp_path, "decisions.md",
+          "# Decisions\n\n"
+          "## October 9 - launch plan approved\n\nPipeline at 13 open deals.\n\n"
+          "## 9 Oct\n\nPipeline at 13 open deals.\n\n"
+          "## Oct 9th, 2026\n\nPipeline at 13 open deals.\n\n"
+          "## March forward\n\nPipeline at 13 open deals.\n")
+    report = lint_folder(tmp_path, today=TODAY)
+    hits = rules(report, "FRESH-1")
+    assert [h["line"] for h in hits] == [17], report["findings"]
+
+
+def test_month_name_date_on_line_scopes_the_claim(tmp_path):
+    write(tmp_path, "status.md",
+          "# Status\n\nOct 9: pipeline at 13 open deals.\n"
+          "Pipeline at 13 open deals.\n")
+    report = lint_folder(tmp_path, today=TODAY)
+    assert [h["line"] for h in rules(report, "FRESH-1")] == [4]
+
+
+def test_fresh3_ignores_extensions_ratios_measures_and_literals(tmp_path):
+    """Every FRESH-3 finding on a team knowledge repo was one of these shapes. A
+    real unmapped id still rings, including a hex id that starts with a digit."""
+    write(tmp_path, "render.md",
+          "# Render\n\n"
+          "Proofs in six4:5/9:16 formats.\n"
+          "Approved clip.mp4:12s vertical.\n"
+          "Inside the batch:10s1080 folder.\n"
+          "Returns score:null when unassessable.\n"
+          "Tracked in linear:ABC-123 and notion:1a2b3c4d.\n")
+    report = lint_folder(tmp_path, today=TODAY)
+    assert [h["text"] for h in rules(report, "FRESH-3")] == [
+        "typed pointer 'linear:ABC-123' has no mapping in .freshness.json",
+        "typed pointer 'notion:1a2b3c4d' has no mapping in .freshness.json"]

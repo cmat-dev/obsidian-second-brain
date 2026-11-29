@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Eugeniu Ghelbur and contributors
+# SPDX-License-Identifier: MIT
+# Author: Eugeniu Ghelbur (AI Automation Engineer working on agent memory), https://github.com/eugeniughelbur/obsidian-second-brain
+# Questions or consulting: e.ghelbur@gmail.com | https://www.linkedin.com/in/eugeniu-ghelbur/ | More: https://theaioperator.io | https://x.com/eugeniu_ghelbur
 """Obsidian Second Brain MCP server.
 
 Exposes the vault as a set of MCP tools so any MCP client - Hermes Agent (via
@@ -49,23 +53,32 @@ sys.path.insert(0, Path(__file__).parent.as_posix())
 import vault_ops  # noqa: E402
 from http_transport import (  # noqa: E402
     disable_tools,
+    http_app_options,
     load_settings,
     run_http,
-    security_settings,
 )
-from mcp.server.fastmcp import FastMCP  # noqa: E402
+
+# MCP SDK moved the server class between major versions: it is `FastMCP` in
+# mcp v1 (`mcp.server.fastmcp`) and was renamed to `MCPServer`
+# (`mcp.server.mcpserver`) in mcp v2. Both expose the same `.tool()` decorator
+# and `.run()` entrypoint, so we select whichever the installed SDK ships and
+# keep the rest of this module version-agnostic. The HTTP options (host, path,
+# transport security) are constructor settings in v1 and arguments of
+# `streamable_http_app()` in v2; http_transport.create_http_app passes them
+# there on v2, so the authenticated transport keeps its DNS rebinding guard.
+try:  # mcp v2+
+    from mcp.server.mcpserver import MCPServer as _MCPServerClass  # noqa: E402
+    MCP_V2 = True
+except ModuleNotFoundError:  # mcp v1
+    from mcp.server.fastmcp import FastMCP as _MCPServerClass  # noqa: E402
+    MCP_V2 = False
 
 settings = load_settings()
-if settings.transport == "streamable-http":
-    mcp = FastMCP(
-        "obsidian-second-brain",
-        host=settings.host,
-        port=settings.port,
-        streamable_http_path="/mcp",
-        transport_security=security_settings(settings),
-    )
+if settings.transport == "streamable-http" and not MCP_V2:
+    mcp = _MCPServerClass("obsidian-second-brain", port=settings.port,
+                          **http_app_options(settings))
 else:
-    mcp = FastMCP("obsidian-second-brain")
+    mcp = _MCPServerClass("obsidian-second-brain")
 
 
 @mcp.tool()

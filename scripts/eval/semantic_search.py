@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Eugeniu Ghelbur and contributors
+# SPDX-License-Identifier: MIT
+# Author: Eugeniu Ghelbur (AI Automation Engineer working on agent memory), https://github.com/eugeniughelbur/obsidian-second-brain
+# Questions or consulting: e.ghelbur@gmail.com | https://www.linkedin.com/in/eugeniu-ghelbur/ | More: https://theaioperator.io | https://x.com/eugeniu_ghelbur
 """Local semantic search for the vault - meaning-based retrieval, nothing leaves the machine.
 
 This is the "map of meaning" layer: it asks a LOCAL embedding model (via Ollama,
@@ -306,7 +310,10 @@ def build_index(vault: Path, verbose: bool = True) -> dict:
     cache: dict = {}
     if index_path.exists():
         try:
-            cache = json.loads(index_path.read_text())
+            # utf-8 (#404): the index is written as UTF-8 below. Read with the
+            # Windows code page, a non-ASCII title raised here and the except
+            # dropped the cache, so every build re-embedded the whole vault.
+            cache = json.loads(index_path.read_text(encoding="utf-8"))
         except Exception:
             cache = {}
     # Format 2 = per-chunk vectors with identity headers (fix 13/24). A cache in
@@ -402,7 +409,7 @@ def load_index(vault: Path) -> dict:
     index_path = vault / INDEX_FILE
     if not index_path.exists():
         raise RuntimeError(f"No semantic index at {index_path}. Build it first: --build")
-    return json.loads(index_path.read_text())
+    return json.loads(index_path.read_text(encoding="utf-8"))
 
 
 # --------------------------------------------------------------------------- #

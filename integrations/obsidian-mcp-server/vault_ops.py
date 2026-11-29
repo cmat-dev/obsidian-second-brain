@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Eugeniu Ghelbur and contributors
+# SPDX-License-Identifier: MIT
+# Author: Eugeniu Ghelbur (AI Automation Engineer working on agent memory), https://github.com/eugeniughelbur/obsidian-second-brain
+# Questions or consulting: e.ghelbur@gmail.com | https://www.linkedin.com/in/eugeniu-ghelbur/ | More: https://theaioperator.io | https://x.com/eugeniu_ghelbur
 """Vault operations for the Obsidian Second Brain MCP server.
 
 Pure stdlib, no MCP dependency, so the logic is unit-testable on its own. The
@@ -17,6 +21,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import unicodedata
@@ -24,7 +29,8 @@ import urllib.request
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Optional
+from threading import Lock
+from typing import Any, Callable, Dict, List, Optional
 
 _VAULT_ENV = "OBSIDIAN_VAULT_PATH"
 
@@ -136,6 +142,23 @@ _STATUS_RE = re.compile(r"(?m)^status:\s*['\"]?([A-Za-z0-9_-]+)")
 # set only (both notes compete on the same query), so it stays O(results).
 _SUPERSEDES_RE = re.compile(r"(?m)^supersedes:\s*(.+)$")
 _WIKILINK_TARGET_RE = re.compile(r"\[\[([^\]|#]+)")
+# Typed-edge supersession (#408). A note states "I replace that one" either as
+# the legacy top-level `supersedes:` scalar or as a `relations:` block - and it
+# states "I was replaced" as `relations.superseded_by:`. The rerank read only the
+# scalar, so a note whose own frontmatter said it had been superseded kept
+# ranking above the note that replaced it, which is the exact stale-answer
+# failure the freshness policy exists to prevent. `vault_ops.py` ships standalone
+# inside the MCP server, so this parse is local instead of importing
+# scripts/link_graph.py; it reads the same shapes that graph parser does (block
+# style, list or inline array, plus the legacy scalars), so a note the health
+# lint accepts as a typed edge is a note the rerank honours.
+_EDGE_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(.*)$")
+# One relation type's array inside an inline `relations: {...}` mapping.
+_INLINE_EDGE_RE = r"(?:^|[{{,])\s*{key}:\s*\[(.*?)\](?=\s*[,}}]|\s*$)"
+# Frontmatter budget for the edge scan. Frontmatter precedes the body, so this
+# bounds the read without dropping a realistic `relations:` block; the body is
+# never scanned, which keeps a `superseded_by:` mentioned in prose inert.
+_EDGE_SCAN_CHARS = 4000
 _DATE_RE_FM = re.compile(r"(?m)^(?:updated|date):\s*['\"]?(\d{4})-(\d{2})-(\d{2})")
 _CURRENT_INTENT = {"current", "currently", "now", "today", "still", "latest", "actual"}
 _STATUS_FADE = float(os.environ.get("OBSIDIAN_SEARCH_STATUS_FADE") or "0.6")
@@ -157,26 +180,123 @@ def _note_age_days(text: str, md: Path) -> float:
         return 0.0
 
 
+def _link_stem(target: str) -> str:
+    """Lowercased note stem a wikilink target points at: the last path component
+    with only a literal `.md` removed. Titles are not paths, so `PurePosixPath.stem`
+    would cut `Pricing v2.1` to `pricing v2` and the link would never match the
+    note `Pricing v2.1.md` (the #93 class, fixed in vault_health.py)."""
+    name = target.strip().rsplit("/", 1)[-1]
+    if name.lower().endswith(".md"):
+        name = name[:-3]
+    return name.lower()
+
+
+def _supersession_edges(text: str) -> tuple[set, set]:
+    """Read a note's typed supersession claims out of its frontmatter.
+
+    Returns (supersedes, superseded_by), each a set of lowercased note stems a
+    wikilink points at. Only frontmatter is read, so a `superseded_by:` word in
+    the body is not a claim.
+
+    Both storage shapes are honoured because the vault accepts both: the legacy
+    top-level scalars (`supersedes: "[[A]]"`, `superseded_by: "[[B]]"`) and the
+    `relations:` block from Rule 6 in references/ai-first-rules.md, as either an
+    inline array or a list:
+
+        relations:
+          supersedes: ["[[Knowledge/ADR-006]]"]
+          superseded_by:
+            - "[[ADR-008]]"
+
+    A target counts by its note stem, the same key the rerank already compares
+    paths with, so a vault-relative path in the link resolves. A `relations:`
+    key outside the two supersession types produces an edge the freshness rerank
+    does not act on; the typed-edge lint still validates it."""
+    fm_lines, _, had_fm = _split_frontmatter(text[:_EDGE_SCAN_CHARS])
+    if not had_fm:
+        return set(), set()
+
+    def targets(raw: str) -> set:
+        return {_link_stem(t) for t in _WIKILINK_TARGET_RE.findall(raw) if t.strip()}
+
+    supersedes: set = set()
+    superseded_by: set = set()
+    sinks = {"supersedes": supersedes, "superseded_by": superseded_by}
+    key: Optional[str] = None          # the relation type currently collecting
+    for line in fm_lines:
+        if not line.strip():
+            continue
+        if line[:1] not in (" ", "\t"):
+            # A column-0 key ends any open block and may open a new one.
+            m = _EDGE_KEY_RE.match(line)
+            key = None
+            if not m:
+                continue
+            name, raw = m.group(1), m.group(2)
+            if name in sinks:
+                # Scalar or inline array; a bare key starts a list block whose
+                # items the indented branch below collects.
+                sinks[name] |= targets(raw)
+                key = None if raw.strip() else name
+            elif name == "relations" and raw.strip():
+                # Inline mapping: relations: {supersedes: ["[[A]]"], ...}
+                # The array ends at the `]` before a `,` or `}`, not at the
+                # first `]`, which would close the first wikilink and drop
+                # every target after it.
+                for subs in re.findall(_INLINE_EDGE_RE.format(key="supersedes"), raw):
+                    supersedes |= targets(subs)
+                for subs in re.findall(_INLINE_EDGE_RE.format(key="superseded_by"), raw):
+                    superseded_by |= targets(subs)
+            continue
+        body = line.strip()
+        if body.startswith("-"):
+            if key in sinks:
+                sinks[key] |= targets(body)
+            continue
+        m = _EDGE_KEY_RE.match(body)
+        if not m:
+            continue
+        key = m.group(1)               # a relation type inside `relations:`
+        if key in sinks:
+            sinks[key] |= targets(m.group(2))
+    return supersedes, superseded_by
+
+
 def _freshness_rerank(results, vault: Path, current_intent: bool):
     """Post-fusion re-rank: the semantic arm knows nothing about time or status,
     so fusion happily served a superseded note above the one that still holds for
     a "what is current now" query. Reads only the top results' frontmatter heads
     (cheap): stale-status notes step back always (their own metadata says they
     no longer hold); recency reorders only when the query asks about the
-    present. Rank-derived base scores keep this a reorder, never a rewrite."""
-    # Pass 1: read heads once; collect every note some OTHER candidate claims
-    # to supersede (by wikilink target stem, lowercased).
+    present. Rank-derived base scores keep this a reorder, never a rewrite.
+
+    Supersession is read from both ends (#408): the note that replaces another
+    fades its target even when the target's own status was never updated, and a
+    note whose own frontmatter says `relations.superseded_by` steps back for the
+    same reason a stale `status:` does."""
+    # Pass 1: read the frontmatter window once per candidate; collect every note
+    # some OTHER candidate claims to supersede (by wikilink target stem,
+    # lowercased), and every note that says another note replaced it.
     heads: list[str] = []
     superseded_targets: set = set()
+    self_superseded: set = set()
     for r in results:
         try:
-            head = (vault / r["path"]).read_text(encoding="utf-8-sig", errors="ignore")[:400]
+            text = (vault / r["path"]).read_text(
+                encoding="utf-8-sig", errors="ignore")[:_EDGE_SCAN_CHARS]
         except OSError:
-            head = ""
+            text = ""
+        head = text[:400]
         heads.append(head)
         for line in _SUPERSEDES_RE.findall(head):
             for target in _WIKILINK_TARGET_RE.findall(line):
-                superseded_targets.add(PurePosixPath(target.strip()).stem.lower())
+                superseded_targets.add(_link_stem(target))
+        if not text:
+            continue
+        supersedes, superseded_by = _supersession_edges(text)
+        superseded_targets |= supersedes
+        if superseded_by:
+            self_superseded.add(PurePosixPath(r["path"]).stem.lower())
 
     rescored = []
     for i, (r, head) in enumerate(zip(results, heads, strict=True)):
@@ -184,9 +304,14 @@ def _freshness_rerank(results, vault: Path, current_intent: bool):
         sm = _STATUS_RE.search(head)
         if sm and sm.group(1).lower() in _STALE_STATUSES:
             weight *= _STATUS_FADE
+        stem = PurePosixPath(r["path"]).stem.lower()
         # Reverse edge: a candidate that another candidate supersedes steps
         # back even when its own status was never updated.
-        if superseded_targets and PurePosixPath(r["path"]).stem.lower() in superseded_targets:
+        if superseded_targets and stem in superseded_targets:
+            weight *= _STATUS_FADE
+        # Own edge: `relations.superseded_by` is the note saying it no longer
+        # holds - the same admission `status: superseded` makes.
+        if stem in self_superseded:
             weight *= _STATUS_FADE
         if current_intent and head:
             weight *= _freshness_weight(_note_age_days(head, vault / r["path"]), True)
@@ -235,6 +360,8 @@ _EMBED_BACKEND = os.environ.get("OBSIDIAN_EMBED_BACKEND", "ollama").lower()
 _EMBED_URL = os.environ.get("OBSIDIAN_EMBED_URL", _OLLAMA_URL).rstrip("/")
 _EMBED_KEY = os.environ.get("OBSIDIAN_EMBED_KEY", "")
 _SEMANTIC_ENABLED = os.environ.get("OBSIDIAN_SEARCH_SEMANTIC", "1") != "0"
+_SEMANTIC_FALLBACK_WARNED = False
+_SEMANTIC_FALLBACK_LOCK = Lock()
 _RRF_K = 60
 _FUSE_DEPTH = 25  # how many from each ranking feed the fusion
 # Semantic votes count more than lexical ones in the fusion. Measured on the
@@ -257,6 +384,31 @@ _RRF_SEMANTIC_WEIGHT = float(os.environ.get("OBSIDIAN_RRF_SEMANTIC_WEIGHT") or "
 # default because no measured sweep has backed one, and the weight already
 # converges the fusion to pure-semantic quality on the case sets that were run.
 _FUSE_LEX_DEPTH = int(os.environ.get("OBSIDIAN_RRF_LEX_DEPTH") or "25")
+# How long one query embedding may take before search falls back to lexical.
+# The index build waits 120s with retries; a query waits this long with none,
+# so on a loaded machine or a cold model load an index that built fine can
+# still fail to fuse (#386). Raise it there rather than lose the semantic arm.
+# A value that is not a positive number keeps the default and says so, because
+# this is read at import: raising here would take the whole search down.
+def _query_timeout_from_env(default: float = 10.0) -> float:
+    raw = os.environ.get("OBSIDIAN_EMBED_QUERY_TIMEOUT")
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0.0
+    if 0.0 < value < float("inf"):
+        return value
+    print(
+        f"warning: OBSIDIAN_EMBED_QUERY_TIMEOUT={raw!r} is not a positive number "
+        f"of seconds; using {default:g}",
+        file=sys.stderr,
+    )
+    return default
+
+
+_EMBED_QUERY_TIMEOUT = _query_timeout_from_env()
 # The semantic index is built on demand and never invalidates itself, so a note
 # written after the last build is invisible to the semantic arm. On English
 # queries the lexical arm covers for that; on a query in another language it
@@ -382,7 +534,7 @@ def _embed_query(text: str, model: Optional[str] = None) -> Optional[List[float]
         url = f"{_EMBED_URL}/api/embeddings"
     req = urllib.request.Request(url, data=body, headers=headers if _EMBED_BACKEND == "openai"
                                 else {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=10) as r:
+    with urllib.request.urlopen(req, timeout=_EMBED_QUERY_TIMEOUT) as r:
         data = json.loads(r.read())
     if data.get("embedding"):
         return data["embedding"]
@@ -533,30 +685,52 @@ def _warn_if_index_stale(vault: Path, scanned: List[str], notes: Dict[str, Any])
 def _semantic_fuse(
     query: str, lexical: List[Dict[str, Any]], vault: Path, limit: int,
     enabled: Optional[bool] = None, scanned: Optional[List[str]] = None,
+    on_fallback: Optional[Callable[[str], None]] = None,
+    keep_scores: bool = False,
 ) -> Optional[List[Dict[str, Any]]]:
     """Fuse lexical results with local semantic ranking via RRF. Returns None (so the
     caller uses pure lexical) whenever semantic is unavailable or anything fails.
-    enabled overrides the env toggle for this call (None = follow the env)."""
-    if not (_SEMANTIC_ENABLED if enabled is None else enabled):
+    enabled overrides the env toggle for this call (None = follow the env).
+    keep_scores leaves the fused "score" on each result and adds "semantic_score",
+    the note's best-chunk cosine (None when the note is outside the semantic top)."""
+    active = _SEMANTIC_ENABLED if enabled is None else enabled
+    if not active:
+        if enabled is None:
+            _report_semantic_fallback("disabled by configuration", on_fallback, warn=False)
         return None
     index_path = vault / _SEMANTIC_INDEX_FILE
     if not index_path.exists():
+        _report_semantic_fallback("semantic index missing", on_fallback, warn=False)
         return None
     try:
         index = _load_index_cached(index_path)
         notes = index.get("notes") or {}
         if not notes:
+            _report_semantic_fallback("semantic index has no vectors", on_fallback)
             return None
         _warn_if_index_stale(vault, scanned or [], notes)
         # The query MUST be embedded with the model the index was built with -
         # vectors from different models live in different spaces (fix 16/24).
-        qvec = _embed_query(query, model=index.get("model") or _EMBED_MODEL)
+        try:
+            qvec = _embed_query(query, model=index.get("model") or _EMBED_MODEL)
+        except Exception as exc:
+            reason = getattr(exc, "reason", None)
+            timed_out = isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError) \
+                or "timed out" in str(exc).lower()
+            _report_semantic_fallback(
+                "embedding timed out" if timed_out else f"semantic error ({type(exc).__name__})",
+                on_fallback,
+                warn=True,
+            )
+            return None
         if not qvec:
+            _report_semantic_fallback("query embedding unavailable", on_fallback, warn=True)
             return None
         # Normalize the query ONCE. It is invariant across the whole scoring
         # loop, and recomputing its norm per comparison was a third of the work.
         qunit = _unit(qvec)
         if not qunit:
+            _report_semantic_fallback("query embedding is invalid", on_fallback, warn=True)
             return None
         # Best-chunk scoring (fix 13/24): a note is as relevant as its most
         # relevant section, not the average of everything it contains.
@@ -576,6 +750,9 @@ def _semantic_fuse(
              and (allowed_paths is None or rel in allowed_paths)),
             key=lambda r: r["score"], reverse=True,
         )[:_FUSE_DEPTH]
+        if not sem:
+            _report_semantic_fallback("semantic index has no usable vectors", on_fallback)
+            return None
         lex_rank = {r["path"]: i for i, r in enumerate(lexical[:min(_FUSE_DEPTH, _FUSE_LEX_DEPTH)])}
         sem_rank = {r["path"]: i for i, r in enumerate(sem)}
         snippet = {r["path"]: r.get("snippet", "") for r in lexical}
@@ -589,21 +766,64 @@ def _semantic_fuse(
             fused.append({"path": p, "title": title.get(p, p), "snippet": snippet.get(p, ""), "score": s})
         fused.sort(key=lambda r: r["score"], reverse=True)
         out = fused[:limit]
-        for r in out:
-            r.pop("score", None)
+        if keep_scores:
+            cosine = {r["path"]: r["score"] for r in sem}
+            for r in out:
+                r["score_kind"] = "fused"
+                r["semantic_score"] = cosine.get(r["path"])
+        else:
+            for r in out:
+                r.pop("score", None)
         return out
-    except Exception:
+    except Exception as exc:
+        reason = getattr(exc, "reason", None)
+        timed_out = isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError) \
+            or "timed out" in str(exc).lower()
+        _report_semantic_fallback(
+            "embedding timed out" if timed_out else f"semantic error ({type(exc).__name__})",
+            on_fallback,
+            warn=False,
+        )
         return None  # any failure -> pure lexical, never break search
 
 
-def search(query: str, *, limit: int = 6, semantic: Optional[bool] = None) -> List[Dict[str, Any]]:
+def _report_semantic_fallback(
+    reason: str, callback: Optional[Callable[[str], None]], *, warn: bool = False
+) -> None:
+    """Report degraded search once per process and expose per-query eval telemetry."""
+    global _SEMANTIC_FALLBACK_WARNED
+    if callback is not None:
+        callback(reason)
+    if not warn:
+        return
+    with _SEMANTIC_FALLBACK_LOCK:
+        should_warn = not _SEMANTIC_FALLBACK_WARNED
+        _SEMANTIC_FALLBACK_WARNED = True
+    if should_warn:
+        print(
+            f"warning: semantic search fell back to lexical results ({reason})",
+            file=sys.stderr,
+        )
+
+
+def search(
+    query: str, *, limit: int = 6, semantic: Optional[bool] = None,
+    on_semantic_fallback: Optional[Callable[[str], None]] = None,
+    with_scores: bool = False,
+) -> List[Dict[str, Any]]:
     """Bounded keyword search over vault markdown, fused with local semantic search
     when an embedding index + Ollama are available (else pure lexical).
 
     semantic: force fusion on/off for this call. None (the default, what the MCP
     serves) follows OBSIDIAN_SEARCH_SEMANTIC. The eval harness passes False to get
     a genuinely pure lexical ranking - before this switch existed, "--mode lexical"
-    silently measured the fused blend under a false label (stress-test fix 10/24)."""
+    silently measured the fused blend under a false label (stress-test fix 10/24).
+
+    with_scores: keep each result's "score" and tag it with "score_kind":
+    "lexical" (raw term score) or "fused" (RRF score, plus "semantic_score", the
+    note's best-chunk cosine). Off by default, so the MCP output is unchanged.
+    The eval harness turns it on to judge no-answer cases against a threshold.
+    Ranking is identical either way."""
     vault = resolve_vault()
     terms = _query_terms(query)
     if not terms:
@@ -675,11 +895,24 @@ def search(query: str, *, limit: int = 6, semantic: Optional[bool] = None) -> Li
             file=sys.stderr,
         )
     scored.sort(key=lambda r: r["score"], reverse=True)
-    fused = _semantic_fuse(query, scored, vault, limit, enabled=semantic, scanned=seen)
+    if on_semantic_fallback is None:
+        fused = _semantic_fuse(
+            query, scored, vault, limit, enabled=semantic, scanned=seen,
+            keep_scores=with_scores,
+        )
+    else:
+        fused = _semantic_fuse(
+            query, scored, vault, limit, enabled=semantic, scanned=seen,
+            on_fallback=on_semantic_fallback, keep_scores=with_scores,
+        )
     if fused is not None:
         return _freshness_rerank(fused, vault, current_intent)
-    for r in scored:
-        r.pop("score", None)
+    if with_scores:
+        for r in scored[:limit]:
+            r["score_kind"] = "lexical"
+    else:
+        for r in scored:
+            r.pop("score", None)
     # The pure-lexical fallback gets the same freshness/supersession rerank -
     # it used to skip it entirely, so keyless installs never got the status
     # fade the comment above promises for the lexical arm.
@@ -868,6 +1101,37 @@ def _append_log_line(vault: Path, action: str, description: str) -> str:
     with (vault / "log.md").open("a", encoding="utf-8") as fh:
         fh.write(f"\n## [{day}] {action} | {description}\n")
     return "log.md"
+
+
+_SUMMARY_LIMIT = 140
+_LOG_TITLE_LIMIT = 80
+# The longest link a cut may keep whole. save_note names a note `Inbox/<date> - `
+# plus an 80-character slug, 103 characters with the brackets; a longer span
+# between `[[` and `]]` is pasted data such as `data = [[0,1,...,1499]]`.
+_WIKILINK_MAX = 120
+
+
+def _cut_outside_wikilinks(text: str, limit: int) -> str:
+    """`text` cut to about `limit` characters, never ending inside a wikilink. A
+    plain cut left lines ending in `... following [[2026-09-25 - leane-wor`, which
+    renders as literal brackets and makes link scanners pair it with the next
+    line's `]]`. A link the cut lands in is kept whole when it closes and is
+    link-sized; otherwise the text stops before it. The result is never longer
+    than `limit + _WIKILINK_MAX`."""
+    opened = text.rfind("[[", 0, limit + 1)
+    if opened == -1:
+        return text[:limit]
+    closes = text.find("]]", opened + 2)
+    if closes != -1 and closes + 2 <= limit:
+        return text[:limit]
+    if closes == -1 or closes + 2 - opened > _WIKILINK_MAX:
+        return text[:opened].rstrip()
+    return text[: closes + 2]
+
+
+def _summary_excerpt(content: str, limit: int = _SUMMARY_LIMIT) -> str:
+    """The note's first line, whitespace collapsed and cut for its index entry."""
+    return _cut_outside_wikilinks(re.sub(r"\s+", " ", content.split("\n", 1)[0]).strip(), limit)
 
 
 def _add_index_entry(vault: Path, rel: str, summary: str) -> str:
@@ -1080,14 +1344,22 @@ def save_note(
                 "use obsidian_update_note to append to it, or save under a different title"
             )
         }
-    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        # Same shapes as move_note (#368): a parent that is an existing file
+        # raises FileExistsError, an ancestor that is one NotADirectoryError.
+        return {"error": f"could not create the note folder: {exc}"}
     rel = target.relative_to(vault).as_posix()
     action = "ingest" if raw_request else ("save" if path else "capture")
-    first = re.sub(r"\s+", " ", (summary if raw_request and summary else content).split("\n", 1)[0]).strip()[:140]
+    first = _summary_excerpt(summary if raw_request and summary else content)
     tag_note = f" (tags: {', '.join(tags)})" if tags else ""
     action_word = 'ingested' if raw_request else action + 'd'
+    # The title can already end inside a link (capture_idea cuts it at 60). The
+    # filename drops the brackets, so only the log line needs the safe cut.
+    logged_title = _cut_outside_wikilinks(title, _LOG_TITLE_LIMIT)
     committed = _commit_note(vault, rel, body, None, action,
-                             f"{title[:80]} -> [[{rel[:-3]}]]{tag_note}",
+                             f"{logged_title} -> [[{rel[:-3]}]]{tag_note}".lstrip(),
                              summary=f"`type: {note_type}`, {action_word} {_now().strftime('%Y-%m-%d %H:%M')} through the MCP server. {first}",
                              read_checks=read_checks)
     if "error" in committed:
@@ -1230,6 +1502,84 @@ def replace_text(rel: str, old_text: str, new_text: str, *, expected_sha256: Opt
     return result
 
 
+def _exclusive_copy(src: Path, dst: Path, destination: str) -> Optional[Dict[str, Any]]:
+    """Create dst as a verified byte copy of src; return an error dict or None."""
+    # A preflight exists() check followed by os.replace() has a race: another
+    # writer can create the destination between them and be overwritten. So the
+    # destination is created with O_CREAT | O_EXCL, which fails if it exists in
+    # the same syscall. It is a new file, never a hard link to the source: cloud
+    # sync clients (OneDrive, Dropbox, iCloud) track files by identity, and on
+    # OneDrive a brief shared inode left two notes with swapped contents (#324). The
+    # source is removed only after the copy reads back byte for byte and the
+    # source still holds what was copied; on any failure the half-made
+    # destination is removed only if it is still the file this call created.
+    try:
+        data = src.read_bytes()
+    except OSError as exc:
+        return {"error": f"could not read source: {exc}"}
+    try:
+        fd = os.open(str(dst), os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_BINARY", 0))
+    except FileExistsError:
+        return {"error": f"destination already exists: {destination}"}
+    except OSError as exc:
+        return {"error": f"could not create destination safely: {exc}"}
+    # Raw descriptor calls, not a buffered file object: a buffered close after a
+    # failed write flushes again and raises past the error return.
+    open_fd = [fd]
+
+    def close_fd():
+        if open_fd:
+            try:
+                os.close(open_fd.pop())
+            except OSError:
+                pass
+
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if not written:
+                raise OSError("destination accepted no bytes")
+            view = view[written:]
+        os.fsync(fd)
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        if b"".join(chunks) != data:
+            raise OSError("destination did not read back identical to the source")
+        if src.read_bytes() != data:
+            raise OSError("source changed during the move; it was left in place")
+    except OSError as exc:
+        # While our descriptor is open its inode cannot be freed, so no other
+        # file can reuse the number (ext4 reuses it at once). Windows cannot
+        # unlink a file it holds open, but there no other writer can replace it
+        # meanwhile either, so close first and compare. An inode of 0 (some
+        # network shares) identifies nothing, so the copy is left in place.
+        try:
+            created = os.fstat(fd).st_ino
+        except OSError:
+            created = 0
+        if os.name == "nt":
+            close_fd()
+        try:
+            if created and dst.stat().st_ino == created:
+                dst.unlink()
+        except OSError:
+            pass
+        return {"error": f"could not create destination safely: {exc}"}
+    finally:
+        close_fd()
+    try:
+        shutil.copystat(src, dst)
+    except OSError:
+        pass
+    return None
+
+
 def move_note(source: str, destination: str, *, expected_sha256: Optional[str] = None) -> Dict[str, Any]:
     """Move one note inside the vault without overwriting anything."""
     vault = resolve_vault()
@@ -1246,16 +1596,12 @@ def move_note(source: str, destination: str, *, expected_sha256: Optional[str] =
         return {"error": f"not found: {source}"}
     try:
         original, _ = _write_snapshot(src, expected_sha256)
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        return {"error": f"could not read source: {exc}"}
+    except ValueError as exc:
         return {"error": str(exc)}
     if dst.exists():
         return {"error": f"destination already exists: {destination}"}
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    # A preflight exists() check followed by os.replace() has a race: another
-    # writer can create the destination between them and be overwritten. A hard
-    # link is exclusive at the filesystem boundary; unlinking the source then
-    # completes the move. If unlinking fails, both copies remain (safe) rather
-    # than either note being lost.
     try:
         engine = _transaction_engine(vault)
         engine.target_path(vault, src.relative_to(vault).as_posix())
@@ -1266,12 +1612,28 @@ def move_note(source: str, destination: str, *, expected_sha256: Optional[str] =
                     return {'error': f'Unresolved transaction: {journal.stem}'}
             if not _unchanged_since(src, original):
                 return {"error": f"{source} {_NOTE_CHANGED_HINT}"}
-            os.link(src, dst)
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                # A parent that is an existing file raises FileExistsError, an
+                # ancestor that is one NotADirectoryError (#368).
+                return {"error": f"could not create the destination folder: {exc}"}
+            # A copy, never a hard link: a shared inode can swap two notes'
+            # contents under cloud sync (#324). See _exclusive_copy.
+            failed = _exclusive_copy(src, dst, destination)
+            if failed:
+                return failed
             # A sync client may replace the source without taking this lock.
-            # Refuse to unlink a replacement that is not the linked original.
-            if not src.samefile(dst) or not _unchanged_since(src, original):
+            # Leave a replacement in place rather than delete unseen content.
+            if not _unchanged_since(src, original):
                 return {'error': f'{source} {_NOTE_CHANGED_HINT}', 'destination': destination}
-            src.unlink()
+            try:
+                src.unlink()
+            except OSError as exc:
+                return {
+                    "error": f"destination was created but source could not be removed: {exc}",
+                    "destination": destination,
+                }
     except FileExistsError:
         return {"error": f"destination already exists: {destination}"}
     except (OSError, ValueError, RuntimeError) as exc:
@@ -1356,7 +1718,7 @@ def validate_note(rel: str) -> Dict[str, Any]:
     seen = set()
     for link in _wikilinks(text):
         norm = _norm_link(link)
-        if norm and norm not in index and norm not in seen:
+        if norm not in index and norm not in seen:
             seen.add(norm)
             issues.append(f"unresolved wikilink: [[{link}]]")
     return {"path": rel, "ok": not issues, "issues": issues}
@@ -1421,9 +1783,14 @@ def vault_health() -> Dict[str, Any]:
         for link in links:
             norm = _norm_link(link)
             linked_to.add(norm)
-            if norm and norm not in index and len(wanted) < 10:
+            if norm not in index and len(wanted) < 10:
                 wanted.append({"in": rel, "link": link})
-    orphans = [p for s, p in note_paths.items() if s not in linked_to and s not in has_outbound]
+    # Home.md and _CLAUDE.md are entry points nothing links to, exempt from the
+    # orphan check in scripts/vault_health.py too (#344).
+    orphans = [
+        p for s, p in note_paths.items()
+        if s not in linked_to and s not in has_outbound and p not in ("Home.md", "_CLAUDE.md")
+    ]
     return {
         "notes_scanned": count,
         "capped": count >= _MAX_FILES_SCANNED,
@@ -1895,9 +2262,13 @@ _INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 
 def _wikilinks(text: str) -> List[str]:
     """Return the raw target of each [[wikilink]] (before any | alias or # anchor),
-    ignoring links quoted inside fenced code blocks or inline code spans."""
+    ignoring links quoted inside fenced code blocks or inline code spans.
+
+    A trailing backslash is dropped: it is the escape of the alias pipe inside
+    a Markdown table cell (`[[Note\\|alias]]`), not part of the target. Same
+    handling as scripts/vault_health.py (#344)."""
     stripped = _INLINE_CODE_RE.sub("", _CODE_FENCE_RE.sub("", text))
-    return [m.group(1).strip() for m in _WIKILINK_RE.finditer(stripped)]
+    return [m.group(1).strip().rstrip("\\").strip() for m in _WIKILINK_RE.finditer(stripped)]
 
 
 def _nfc(s: str) -> str:

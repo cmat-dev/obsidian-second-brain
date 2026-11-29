@@ -97,7 +97,7 @@ def test_public_https_default_port_is_normalized():
 
 @pytest.fixture()
 def server_factory(tmp_path, monkeypatch):
-    pytest.importorskip("mcp.server.fastmcp", reason="Install mcp<2 for live protocol tests")
+    pytest.importorskip("mcp", reason="Install mcp for live protocol tests")
     root = tmp_path / "vault"
     root.mkdir()
     (root / "note.md").write_text("Synthetic vault content.\n", encoding="utf-8")
@@ -262,7 +262,7 @@ def test_invalid_disabled_name_refuses_server_start(server_factory):
 
 
 def test_real_stdio_handshake_still_works_without_http_key(tmp_path):
-    pytest.importorskip("mcp", reason="Install mcp<2 for live protocol tests")
+    pytest.importorskip("mcp", reason="Install mcp for live protocol tests")
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
@@ -283,7 +283,8 @@ def test_real_stdio_handshake_still_works_without_http_key(tmp_path):
                 assert len(tools.tools) == 13
                 assert "obsidian_move_note" in {tool.name for tool in tools.tools}
                 result = await session.call_tool("obsidian_read_note", {"path": "note.md"})
-                assert not result.isError
+                # mcp v2 renamed the client field isError to is_error.
+                assert not getattr(result, "is_error", getattr(result, "isError", False))
                 assert json.loads(result.content[0].text)["content"] == "Synthetic stdio note.\n"
 
     asyncio.run(asyncio.wait_for(round_trip(), timeout=20))

@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Eugeniu Ghelbur and contributors
+# SPDX-License-Identifier: MIT
+# Author: Eugeniu Ghelbur (AI Automation Engineer working on agent memory), https://github.com/eugeniughelbur/obsidian-second-brain
+# Questions or consulting: e.ghelbur@gmail.com | https://www.linkedin.com/in/eugeniu-ghelbur/ | More: https://theaioperator.io | https://x.com/eugeniu_ghelbur
 # =============================================================================
 # adapters/lib.sh - Shared helpers for platform adapters
 # =============================================================================
@@ -344,6 +348,7 @@ copy_scripts_with_project() {
   cp -R "$src/." "$dst/"
   cp "$src/../pyproject.toml" "$(dirname "$dst")/pyproject.toml"
   copy_vault_ops "$src/.." "$(dirname "$dst")"
+  copy_validate_hook "$src/.." "$(dirname "$dst")"
 }
 
 # copy_vault_ops <src-root> <dst-root>
@@ -364,6 +369,22 @@ copy_vault_ops() {
   [[ ! -f "$helper" ]] || cp "$helper" "$dst/vault_transaction.py"
   local raw_helper="$1/integrations/obsidian-mcp-server/raw_source.py"
   [[ ! -f "$raw_helper" ]] || cp "$raw_helper" "$dst/raw_source.py"
+}
+
+# copy_validate_hook <src-root> <dst-root>
+# scripts/check_notes.py shells out to hooks/validate-ai-first.sh beside it.
+# A build that ships scripts/ without that validator leaves check_notes.py
+# without its runtime dependency (#421). Copies only the validator script,
+# not Claude Code's hook registration files.
+copy_validate_hook() {
+  local src="$1/hooks/validate-ai-first.sh"
+  local dst="$2/hooks"
+  if [[ ! -f "$src" ]]; then
+    echo "error: required validator hook missing at $src" >&2
+    return 1
+  fi
+  mkdir -p "$dst"
+  cp "$src" "$dst/validate-ai-first.sh"
 }
 
 # copy_references_rewritten <src-refs-dir> <dst-refs-dir> <platform_dir>
@@ -397,6 +418,48 @@ strip_quotes() {
   v="${v#\"}"; v="${v%\"}"
   v="${v#\'}"; v="${v%\'}"
   printf '%s' "$v"
+}
+
+# skill_display_title <identifier>
+# Print an ATX H1 for a skill directory name: obsidian-save -> "# Obsidian Save".
+# ASCII only. Skill ids are [a-z0-9-], and locale-aware toupper can turn a
+# leading "i" into a non-ASCII capital.
+skill_display_title() {
+  awk -v name="$1" 'BEGIN {
+    n = split(name, parts, "-")
+    out = ""
+    for (i = 1; i <= n; i++) {
+      word = parts[i]
+      if (length(word) == 0) continue
+      c = substr(word, 1, 1)
+      pos = index("abcdefghijklmnopqrstuvwxyz", c)
+      if (pos > 0) c = sprintf("%c", pos + 64)
+      word = c substr(word, 2)
+      out = out (out == "" ? "" : " ") word
+    }
+    print "# " out
+  }'
+}
+
+# emit_skill_title <command-file> <skill-name>
+# Print the skill's own title as the first body heading, then a blank line.
+#
+# OpenClaw's skill picker (openclaw/openclaw#184724) takes the display name
+# from the first ATX H1. The agent-skills and grok-bot builds embed
+# references/ai-first-rules.md, which opens with "# AI-First Note Rules".
+# A command whose body has no H1 of its own then publishes that shared
+# heading as its name. The title goes first so the embedded spec, which is
+# appended unchanged later, is no longer the first heading.
+#
+# A command that already has an H1 (commands/crew.md opens with "# Crew")
+# keeps that heading. Emitting a second one would duplicate it.
+emit_skill_title() {
+  local file="$1" name="$2"
+  if command_body "$file" | grep -q '^# [^#]'; then
+    return 0
+  fi
+  skill_display_title "$name"
+  echo
 }
 
 # emit_ai_first_rule <references_path>

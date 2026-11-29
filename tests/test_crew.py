@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +27,11 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setenv("CREW_DIR", str(folder))
     monkeypatch.setenv("OBSIDIAN_ENV_FILE", str(home / "empty.env"))
     monkeypatch.delenv("OBSIDIAN_VAULT_PATH", raising=False)
+    # A CODEX_HOME from the developer's shell would point setup at their real Codex config.
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    # Running the suite inside Claude Code would tag every `add --agent claude`
+    # with the developer's own session (#398). Tests that want one set it.
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     monkeypatch.chdir(tmp_path)
     return home, folder
 
@@ -143,6 +150,255 @@ def test_bounded_reads_show_newest_and_count_older(sandbox):
     run("show", "--agent", "codex", "--limit", "0", ok=False)
 
 
+def hook_stdout(agent, event="SessionStart", session="s1", payload_extra=None):
+    payload = {"hook_event_name": event, "session_id": session}
+    if payload_extra:
+        payload.update(payload_extra)
+    return run("show", "--agent", agent, "--new", "--hook", payload=json.dumps(payload)).stdout
+
+
+def hook_context(agent, event="SessionStart", session="s1"):
+    """The text a host would inject for this hook event."""
+    stdout = hook_stdout(agent, event, session).strip()
+    if not stdout:
+        return ""
+    data = json.loads(stdout)
+    if agent == "cursor":
+        return data.get("additional_context", "")
+    return data["hookSpecificOutput"]["additionalContext"]
+
+
+def test_sibling_claude_sessions_see_each_others_jobs(sandbox, monkeypatch):
+    """#398: records() hid every line from the reader's own agent, so one Claude
+    Code session never saw what another had just done. A line now carries its
+    writer session, read from CLAUDE_CODE_SESSION_ID, and only that session
+    skips it."""
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-a")
+    add(text="session A shipped the fix")
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+
+    assert "session A shipped the fix" in hook_context("claude", session="session-b")
+
+
+def test_a_session_never_sees_its_own_job_echoed(sandbox, monkeypatch):
+    """Guard for the change above: the writing session still skips its own line."""
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-a")
+    add(text="session A shipped the fix")
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+
+    assert "session A shipped the fix" not in hook_context("claude", session="session-a")
+
+
+def test_same_agent_job_without_a_writer_stays_hidden(sandbox, monkeypatch):
+    """A line with no known writer (logged before this change, or from a host
+    with no session id) keeps the old rule, so no session sees its own job
+    echoed back and old history does not flood a new session."""
+    add(text="no session known")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-a")
+    add(agent="codex", text="codex job")
+
+    context = hook_context("claude", session="session-b")
+    assert "no session known" not in context
+    assert "codex job" in context
+
+
+def test_manual_and_plain_reads_keep_hiding_same_agent_jobs(sandbox, monkeypatch):
+    """Only a named session can tell its own jobs from a sibling's. The manual
+    read on the shared default cursor, and plain show, keep hiding them."""
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-a")
+    add(text="session A job")
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+
+    assert "session A job" not in run("show", "--agent", "claude", "--new").stdout
+    assert "session A job" not in run("show", "--agent", "claude").stdout
+    assert "session A job" in run("digest").stdout
+
+
+def test_add_session_flag_names_the_writer_for_other_hosts(sandbox):
+    """Hosts without CLAUDE_CODE_SESSION_ID pass --session; the raw id is
+    never stored, only its hash."""
+    run("add", "--agent", "codex", "--area", "side", "--did", "codex job one",
+        "--where", "a.py", "--session", "thread-1")
+    assert "codex job one" in hook_context("codex", session="thread-2")
+    assert "codex job one" not in hook_context("codex", session="thread-1")
+    stored = "".join(p.read_text(encoding="utf-8") for p in (sandbox[1] / ".crew-writers").glob("*.json"))
+    assert "thread-1" not in stored
+
+
+def test_new_read_keeps_jobs_when_lessons_would_fill_the_window(sandbox):
+    """Lessons used to occupy unread[-limit:], so jobs disappeared once lessons >= limit."""
+    for n in range(3):
+        add("codex", f"window job {n}")
+    for n in range(6):
+        lesson("claude", f"window lesson {n}")
+    output = run("show", "--agent", "claude", "--new", "--limit", "2").stdout
+    assert "window job 1" in output and "window job 2" in output
+    assert "window job 0" not in output
+    assert "1 older unread records not shown" in output
+    assert "window lesson 0" in output and "window lesson 5" in output
+
+
+def test_issue_397_hook_read_shows_jobs_under_the_cap(sandbox):
+    """The reported repro: 20 jobs, 60 lessons, 45 dropped, one of the rest kept."""
+    detail = "detail " * 20
+    for n in range(1, 21):
+        run(
+            "add", "--agent", "codex", "--area", "demo", "--did", f"job {n}",
+            "--where", f"notes/job{n}.md",
+        )
+    for n in range(1, 61):
+        run(
+            "lesson", "--from", "codex", "--for", "claude", "--kind", "lesson",
+            "--text", f"Lesson {n}: {detail}", "--evidence", f"notes/l{n}.md",
+        )
+    for n in range(1, 46):
+        run("drop", f"L{n}")
+    run("keep", "L46")
+    stdout = hook_stdout("claude")
+    context = json.loads(stdout)["hookSpecificOutput"]["additionalContext"]
+    lines = [line for line in context.splitlines() if line.startswith("> ")]
+    lessons = [line for line in lines if line.startswith("> Lesson:")]
+    assert lines[0].startswith("> ") and not lines[0].startswith("> Lesson:")
+    assert lines[-1].startswith("> Lesson:")
+    assert len(lines) - len(lessons) == 20
+    assert lessons, "open lessons still show"
+    assert all("| dropped |" not in line and "| kept |" not in line for line in lessons)
+    assert any("Lesson 60:" in line for line in lessons)
+    assert len(context) < 10_000
+    assert len(stdout) < 10_000
+    assert hook_stdout("claude", "UserPromptSubmit", payload_extra={"prompt": "hi"}) == ""
+
+
+def test_hook_prints_nothing_when_nothing_is_new(sandbox):
+    add(text="One job")
+    assert "One job" in hook_context("codex")
+    assert hook_stdout("codex", "UserPromptSubmit") == ""
+    assert "One job" in hook_context("cursor", "sessionStart")
+    # Cursor parses hook stdout as JSON. Empty output does not parse, and
+    # setup leaves failClosed at its default of false, so {} stands in for
+    # an empty read on a successful hook.
+    assert hook_stdout("cursor", "postToolUse").strip() == "{}"
+    run("show", "--agent", "codex", "--new")
+    assert "No new records" in run("show", "--agent", "codex", "--new").stdout
+
+
+def test_status_change_is_not_injected_as_a_new_record(sandbox):
+    ident = lesson("claude", "Promote the parser check")
+    first = hook_context("claude")
+    assert ident in first and "| open |" in first
+    run("keep", ident)
+    assert hook_stdout("claude", "UserPromptSubmit") == ""
+    assert "| kept |" in run("show", "--agent", "claude").stdout
+    assert "Promote the parser check" in run("digest").stdout
+
+
+def test_plain_show_keeps_jobs_and_lists_decided_lessons(sandbox):
+    for n in range(3):
+        add("codex", f"plain job {n}")
+    ids = [lesson("claude", f"plain lesson {n}") for n in range(4)]
+    run("drop", ids[-1])
+    output = run("show", "--agent", "claude", "--limit", "2").stdout
+    assert "plain job 1" in output and "plain job 2" in output
+    assert "plain job 0" not in output
+    assert "plain lesson 3" in output and "| dropped |" in output
+    fresh = run("show", "--agent", "claude", "--new", "--limit", "2").stdout
+    assert "plain job 2" in fresh
+    assert "plain lesson 0" in fresh
+    assert "plain lesson 3" not in fresh
+    assert "| dropped |" not in fresh
+
+
+def test_hook_read_leaves_the_rest_unread_for_the_next_event(sandbox):
+    for n in range(30):
+        add("codex", f"long job {n:02d} " + "y" * 570)
+    seen = []
+    notes = 0
+    for event in ("SessionStart", "UserPromptSubmit", "UserPromptSubmit", "UserPromptSubmit"):
+        stdout = hook_stdout("claude", event)
+        if not stdout.strip():
+            break
+        assert len(stdout) < 10_000
+        context = json.loads(stdout)["hookSpecificOutput"]["additionalContext"]
+        assert len(context) <= 9_000
+        if "hook size limit" in context:
+            notes += 1
+        seen.extend(line for line in context.splitlines() if "long job " in line)
+    assert notes
+    ids = sorted(line.split("long job ")[1][:2] for line in seen)
+    assert ids == [f"{n:02d}" for n in range(30)]
+    assert hook_stdout("claude", "UserPromptSubmit") == ""
+
+
+def test_identical_copies_that_do_not_fit_are_not_promised_again(sandbox):
+    """Printing a line consumes its identical copies, so the note must not offer them."""
+    for _ in range(15):
+        add("codex", "same long job " + "y" * 570)
+    first = hook_context("claude")
+    shown = [line for line in first.splitlines() if "same long job" in line]
+    assert shown and len(shown) < 15
+    promised = 0
+    for line in first.splitlines():
+        if "more unread records were left out to fit the hook size limit" in line:
+            promised = int(line.split()[0])
+    second = hook_stdout("claude", "UserPromptSubmit")
+    if second.strip():
+        follow = json.loads(second)["hookSpecificOutput"]["additionalContext"]
+        arrived = sum(1 for line in follow.splitlines() if "same long job" in line)
+    else:
+        arrived = 0
+    assert promised == arrived == 0
+
+
+def test_pre_change_reader_cursor_still_hides_consumed_lines(sandbox):
+    """A .crew-readers file from before the hook budget is a hash-to-count map."""
+    _, folder = sandbox
+    fixture = Path(__file__).parent / "fixtures" / "crew-pre-change"
+    reader = hashlib.sha256(b"claude:pre-change").hexdigest()
+    cursor = fixture / ".crew-readers" / f"{reader}.json"
+    saved = json.loads(cursor.read_text(encoding="utf-8"))
+    assert saved and all(isinstance(count, int) and count >= 1 for count in saved.values())
+    shutil.copytree(fixture, folder, dirs_exist_ok=True)
+    output = run("show", "--agent", "claude", "--new", "--session", "pre-change").stdout
+    assert "already seen job" not in output
+    assert "Already read lesson" not in output
+    assert "still unread job" in output
+    assert "Still unread lesson" in output
+    again = run("show", "--agent", "claude", "--new", "--session", "pre-change").stdout
+    assert "still unread job" not in again
+    assert "Still unread lesson" not in again
+
+
+def test_codex_hook_stays_under_its_smaller_budget(sandbox):
+    for n in range(20):
+        add("claude", f"codex budget {n:02d} " + "y" * 570)
+    stdout = hook_stdout("codex")
+    assert len(stdout) < 10_000
+    context = json.loads(stdout)["hookSpecificOutput"]["additionalContext"]
+    assert len(context) <= 5_000
+    assert "hook size limit" in context
+    assert "codex budget" in context
+
+
+def test_hook_stdout_stays_under_the_cap_when_quotes_expand_json(sandbox):
+    for n in range(15):
+        add("codex", f'{n:02d} ' + '"' * 580)
+    stdout = hook_stdout("claude")
+    assert len(stdout) < 10_000
+    context = json.loads(stdout)["hookSpecificOutput"]["additionalContext"]
+    assert len(context) <= 9_000
+    assert '"' in context
+
+
+def test_open_lesson_stays_in_a_hook_read_full_of_long_jobs(sandbox):
+    for n in range(20):
+        add("codex", f"bulk job {n:02d} " + "y" * 570)
+    lesson("claude", "Keep this open lesson visible")
+    context = hook_context("claude")
+    assert "Keep this open lesson visible" in context
+    assert "bulk job" in context
+    assert len(context) <= 9_000
+
+
 def test_read_across_days_and_digest_does_not_consume(sandbox):
     _, folder = sandbox
     folder.mkdir()
@@ -200,6 +456,68 @@ def test_only_keep_promotes_a_lesson(sandbox, agent, path):
     run("keep", ident)
     assert snapshot(home) == before
     run("drop", ident, ok=False)
+
+
+RULES = (
+    ".claude/CLAUDE.md",
+    ".codex/AGENTS.md",
+    ".cursor/rules/crew.mdc",
+    ".config/crew/grok-profile.md",
+)
+
+
+def broken_cursor_home(home):
+    for path in RULES:
+        (home / path).parent.mkdir(parents=True, exist_ok=True)
+        (home / path).write_text("base\n", encoding="utf-8")
+    # Frontmatter with no closing ---, which rules_text() rejects.
+    (home / RULES[2]).write_text("---\ndescription: x\n", encoding="utf-8")
+    return {path: (home / path).read_bytes() for path in RULES}
+
+
+def lesson_status(folder, ident):
+    for line in (folder / "lessons.md").read_text(encoding="utf-8").splitlines():
+        cells = [cell.strip() for cell in line.split("|")]
+        if len(cells) > 6 and cells[1] == ident:
+            return cells[6]
+    return None
+
+
+def test_keep_for_all_changes_no_rules_file_when_one_target_fails(sandbox):
+    # #399: keep wrote Claude's and Codex's rules, then stopped on Cursor's.
+    home, _ = sandbox
+    before = broken_cursor_home(home)
+    ident = lesson(target="all", text="Shared rule")
+    result = run("keep", ident, ok=False)
+    assert {path: (home / path).read_bytes() for path in RULES} == before
+    assert str(home / RULES[2]) in result.stderr
+
+
+def test_keep_for_all_stays_open_and_completes_after_repair(sandbox):
+    # Guard, passes before and after #399: the failed keep must not mark the
+    # lesson kept, and a retry after the repair must reach every target.
+    home, folder = sandbox
+    broken_cursor_home(home)
+    ident = lesson(target="all", text="Shared rule")
+    run("keep", ident, ok=False)
+    assert lesson_status(folder, ident) == "open"
+    (home / RULES[2]).write_text("---\ndescription: x\n---\nbase\n", encoding="utf-8")
+    run("keep", ident)
+    for path in RULES:
+        assert (home / path).read_text(encoding="utf-8").count(f"Kept Crew lesson {ident}") == 1
+    assert lesson_status(folder, ident) == "kept"
+
+
+def test_keep_into_the_crew_folder_itself_does_not_wait_on_its_own_lock(
+    sandbox, monkeypatch
+):
+    # Grok Bot's rules live in ~/.config/crew. With Crew logging there too, the
+    # old per-file lock asked for the lock decide() already held and timed out.
+    home, _ = sandbox
+    monkeypatch.setenv("CREW_DIR", str(home / ".config" / "crew"))
+    ident = lesson(target="grokbot")
+    run("keep", ident)
+    assert "Check the empty input" in (home / RULES[3]).read_text(encoding="utf-8")
 
 
 def test_drop_does_not_promote_or_erase_evidence(sandbox):
@@ -305,6 +623,32 @@ def test_real_installed_hook_commands(sandbox, agent, events):
     run("show", "--agent", agent, "--hook", payload="{oops", ok=False)
 
 
+def test_setup_writes_codex_files_under_codex_home(sandbox, monkeypatch):
+    """Codex reads hooks.json and AGENTS.md from $CODEX_HOME, so setup must write there."""
+    home, folder = sandbox
+    codex_home = home / "codex-alt"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    run("--dir", str(folder), "setup", "--agents", "codex")
+    hooks = json.loads((codex_home / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+    assert "SessionStart" in hooks and "UserPromptSubmit" in hooks
+    assert "<!-- CREW-TEAM begin -->" in (codex_home / "AGENTS.md").read_text(encoding="utf-8")
+    assert not (home / ".codex").exists()
+
+
+def test_setup_detects_codex_by_codex_home(sandbox, monkeypatch):
+    home, folder = sandbox
+    codex_home = home / "codex-alt"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    # No agent binaries on PATH, so only the config folder can select Codex.
+    empty = home / "empty-bin"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    run("--dir", str(folder), "setup")
+    assert (codex_home / "hooks.json").exists()
+
+
 def test_setup_relocation_replaces_only_owned_hooks(sandbox):
     home, folder = sandbox
     run("--dir", str(folder), "setup", "--agents", "codex")
@@ -398,12 +742,16 @@ def test_setup_preserves_kept_lessons_and_existing_cursor_rule(sandbox):
     assert path.read_text(encoding="utf-8") == before
 
 
-def test_all_recipients_and_changed_status_reach_readers(sandbox):
+def test_all_recipients_get_kept_rules_and_decided_lessons_leave_new_reads(sandbox):
     home, _ = sandbox
     ident = lesson(target="all")
     run("show", "--agent", "codex", "--new")
     run("keep", ident)
-    assert "| kept |" in run("show", "--agent", "codex", "--new").stdout
+    # A kept lesson is in the rules file now. --new does not inject it again.
+    second = run("show", "--agent", "codex", "--new").stdout
+    assert ident not in second
+    assert "No new records" in second
+    assert "| kept |" in run("show", "--agent", "codex").stdout
     for path in (
         ".claude/CLAUDE.md",
         ".codex/AGENTS.md",
