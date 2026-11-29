@@ -2223,7 +2223,9 @@ def _is_reparse(path: Path) -> bool:
     try:
         info = path.lstat()
         return bool(getattr(info, 'st_file_attributes', 0) & 0x400 or getattr(info, 'st_reparse_tag', 0))
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
+        # A path that cannot exist (POSIX raises ENOTDIR when an ancestor is a
+        # file) is not a link; the caller then reports the real error (#368).
         return False
 
 

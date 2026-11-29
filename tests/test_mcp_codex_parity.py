@@ -291,9 +291,11 @@ def test_move_note_cleanup_never_removes_a_destination_it_did_not_create(vault, 
 
     def racing_read(self):
         data = real_read(self)
-        if self == src:
+        # Key on "our copy exists", not a read count: the fork's transaction
+        # lock snapshots the source first, so the number of earlier reads differs.
+        if self == src and dst.exists() and not calls:
             calls.append(1)
-            if len(calls) == 2:
+            if calls:
                 # The pre-unlink re-read: another writer swaps in its own
                 # destination and the source has changed, so the move fails.
                 dst.unlink()
