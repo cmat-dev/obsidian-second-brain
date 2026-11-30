@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Eugeniu Ghelbur and contributors
+# SPDX-License-Identifier: MIT
+# Author: Eugeniu Ghelbur (AI Automation Engineer working on agent memory), https://github.com/eugeniughelbur/obsidian-second-brain
+# Questions or consulting: e.ghelbur@gmail.com | https://www.linkedin.com/in/eugeniu-ghelbur/ | More: https://theaioperator.io | https://x.com/eugeniu_ghelbur
 """Strict configuration and bearer authentication for remote MCP access.
 
 The ASGI wrapper forwards lifespan unchanged, so FastMCP retains ownership of
@@ -7,6 +11,7 @@ its Streamable HTTP session manager. It does not buffer streaming responses.
 from __future__ import annotations
 
 import hmac
+import inspect
 import ipaddress
 import os
 import re
@@ -177,11 +182,29 @@ def security_settings(settings: TransportSettings):
     )
 
 
+def http_app_options(settings: TransportSettings) -> dict:
+    """Host, path and DNS rebinding guard for the streamable HTTP app.
+
+    mcp v1 takes these as FastMCP constructor settings; mcp v2 takes them as
+    arguments of MCPServer.streamable_http_app(). Both receive this one dict.
+    """
+    return {
+        "host": settings.host,
+        "streamable_http_path": "/mcp",
+        "transport_security": security_settings(settings),
+    }
+
+
 def create_http_app(mcp, settings: TransportSettings):
-    """Wrap FastMCP's app without replacing or nesting its lifespan."""
+    """Wrap the SDK's app without replacing or nesting its lifespan."""
     if settings.transport != "streamable-http":
         raise ValueError("The HTTP app requires streamable-http transport")
-    return BearerAuthASGI(mcp.streamable_http_app(), settings.api_key)
+    params = inspect.signature(mcp.streamable_http_app).parameters
+    if "transport_security" in params:  # mcp v2: options go to the app
+        app = mcp.streamable_http_app(**http_app_options(settings))
+    else:  # mcp v1: options were set on the FastMCP constructor
+        app = mcp.streamable_http_app()
+    return BearerAuthASGI(app, settings.api_key)
 
 
 def run_http(mcp, settings: TransportSettings) -> None:

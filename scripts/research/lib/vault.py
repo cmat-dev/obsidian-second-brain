@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Eugeniu Ghelbur and contributors
+# SPDX-License-Identifier: MIT
+# Author: Eugeniu Ghelbur (AI Automation Engineer working on agent memory), https://github.com/eugeniughelbur/obsidian-second-brain
+# Questions or consulting: e.ghelbur@gmail.com | https://www.linkedin.com/in/eugeniu-ghelbur/ | More: https://theaioperator.io | https://x.com/eugeniu_ghelbur
 """Writes AI-first research notes to the Obsidian vault.
 
 Each note follows the AI-first vault rule:
@@ -151,7 +155,12 @@ def print_save_links(note_path: Path, file=None) -> None:
 
 
 def append_to_log(operation_summary: str) -> bool:
-    """Append to the vault's log.md per _CLAUDE.md rules. Returns True if appended.
+    """Append one operation-log line per _CLAUDE.md rules. Returns True if appended.
+
+    The vault's own convention decides where, as the MCP server's
+    _append_log_line does: a per-day `Logs/YYYY-MM-DD.md` when `Logs/` exists
+    (as /obsidian-init creates it, leaving log.md a pointer), else a dated
+    section in log.md.
 
     A log that is not UTF-8 (one an earlier Windows run wrote in its code page)
     is left exactly as it is, as append_to_daily does: UTF-8 bytes appended to
@@ -159,26 +168,35 @@ def append_to_log(operation_summary: str) -> bool:
     refusal is said on stderr, so a run that saved its note but changed no log
     does not look like a silent success.
     """
-    log_path = VAULT_PATH / "log.md"
+    now = datetime.now()
+    date = now.strftime("%Y-%m-%d")
+    logs = VAULT_PATH / "Logs"
+    if logs.is_dir():
+        log_path = logs / f"{date}.md"
+        entry = f"**{now.strftime('%H:%M')}** - research-toolkit | {operation_summary}\n"
+    else:
+        log_path = VAULT_PATH / "log.md"
+        entry = f"\n## [{date}] research-toolkit | {operation_summary}\n"
     current = None
     if log_path.exists():
         current = read_exact(log_path)
         if current is None:
             print(
-                "[vault] log.md is not UTF-8 - left untouched, nothing appended. "
+                f"[vault] {log_path.name} is not UTF-8 - left untouched, nothing appended. "
                 "Re-save it as UTF-8 once (see the README FAQ) and re-run.",
                 file=sys.stderr,
             )
             return False
-    date = datetime.now().strftime("%Y-%m-%d")
-    entry = f"\n## [{date}] research-toolkit | {operation_summary}\n"
+    if current is None and logs.is_dir():
+        # A new per-day file starts with its own frontmatter and heading.
+        header = f"---\ntype: log\ndate: {date}\nai-first: true\n---\n\n# {date}\n\n"
+        new_text = header + entry
+    else:
+        new_text = (current or "") + _match_newlines(current or "", entry)
     try:
-        write_exact_if_unchanged(
-            log_path, (current or "") + _match_newlines(current or "", entry), current,
-            vault_root=VAULT_PATH,
-        )
+        write_exact_if_unchanged(log_path, new_text, current, vault_root=VAULT_PATH)
     except NoteChangedError as exc:
-        print(f"[vault] log.md not appended: {exc}", file=sys.stderr)
+        print(f"[vault] {log_path.name} not appended: {exc}", file=sys.stderr)
         return False
     return True
 
