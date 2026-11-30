@@ -929,6 +929,21 @@ def test_antigravity_setup_writes_named_hook_and_global_agents_md(sandbox):
     assert snapshot(home) == before
 
 
+def test_scoped_setup_leaves_grok_profile_alone(sandbox):
+    home, folder = sandbox
+    (home / ".gemini/config").mkdir(parents=True)
+    profile = home / ".config/crew/grok-profile.md"
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    custom = "<!-- CREW-TEAM begin -->\nCustom Grok wording.\n<!-- CREW-TEAM end -->\n"
+    profile.write_text(custom, encoding="utf-8")
+    output = run("--dir", str(folder), "setup", "--agents", "antigravity").stdout
+    assert profile.read_text(encoding="utf-8") == custom
+    assert "Grok Bot" not in output
+    output = run("--dir", str(folder), "setup", "--agents", "grokbot").stdout
+    assert "show --agent grokbot --new" in profile.read_text(encoding="utf-8")
+    assert "Grok Bot has no hooks" in output
+
+
 def test_antigravity_setup_refuses_a_foreign_crew_hook(sandbox):
     home, folder = sandbox
     (home / ".gemini/config").mkdir(parents=True)

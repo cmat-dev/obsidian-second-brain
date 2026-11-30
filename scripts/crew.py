@@ -934,8 +934,11 @@ def setup(folder: Path, args) -> str:
             )
             commands[agent] = command
             result.append(f"Test {agent}: ask 'What did another Crew agent do today?'")
+        # An explicit --agents list scopes setup: Grok's profile is touched only when named.
+        include_grok = not args.agents or "grokbot" in args.agents
         grok = rules_path("grokbot")
-        plan[grok] = replace_block(read(grok), "TEAM", team_rules("grokbot", script, folder))
+        if include_grok:
+            plan[grok] = replace_block(read(grok), "TEAM", team_rules("grokbot", script, folder))
         # Persist the runtime so a moved checkout cannot strand installed hooks.
         plan[script] = Path(__file__).read_text(encoding="utf-8")
         plan[destination / "osb_env.py"] = (
@@ -955,9 +958,11 @@ def setup(folder: Path, args) -> str:
             f"Antigravity: check the crew hook in {hooks_path('antigravity')} "
             "(/hooks in the CLI, Customizations > Hooks in the app and IDE)."
         )
+    result.append("Restart the configured agents to load their rules.")
+    if not include_grok:
+        return "\n".join(result)
     result.extend(
         [
-            "Restart the configured agents to load their rules.",
             "Grok Bot has no hooks. Paste this block into its profile:",
             plan[grok],
             "Grok Bot needs access to this same folder and a Python runner on its host.",
