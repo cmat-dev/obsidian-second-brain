@@ -1,6 +1,6 @@
-# Crew: 4 agents, one logbook
+# Crew: 5 agents, one logbook
 
-Crew stores one Markdown logbook for Claude Code, Codex, Cursor, and Grok Bot.
+Crew stores one Markdown logbook for Claude Code, Codex, Cursor, Google Antigravity, and Grok Bot.
 It works in a plain folder without Obsidian. Python 3.10 or later is required; Crew uses only the standard library.
 
 ## Install and setup
@@ -31,12 +31,14 @@ Rerun setup after upgrading Crew to refresh that copy.
 | Claude Code | `SessionStart`, `UserPromptSubmit` | `~/.claude/CLAUDE.md` |
 | Codex | `SessionStart`, `UserPromptSubmit` | `~/.codex/AGENTS.md` |
 | Cursor | `sessionStart`, `postToolUse` | `~/.cursor/rules/crew.mdc` |
+| Antigravity | `SessionStart`, `PreInvocation` (hook `crew` in `~/.gemini/config/hooks.json`) | `~/.gemini/AGENTS.md` |
 | Grok Bot | Read before each job through its runner | Paste `~/.config/crew/grok-profile.md` into its profile |
 
 Codex requires `/hooks` to review and trust new or changed hooks. Until trusted, its Crew hooks inject nothing.
 See the [Codex hook reference](https://developers.openai.com/codex/hooks).
 Cursor uses `additional_context` JSON for its supported events; see the [Cursor hook reference](https://cursor.com/docs/hooks).
 Claude uses event-specific `additionalContext` JSON; see the [Claude hook reference](https://code.claude.com/docs/en/hooks).
+Antigravity (app, CLI and IDE) runs a named `crew` hook on `SessionStart` and `PreInvocation`. Its payload names no event and carries `conversationId`, which Crew uses as the session. Crew prints an `injectSteps` system message when there is something new and `{}` otherwise; injected steps stay in the conversation, so a read that repeats nothing matters on an event that fires before every model call. Setup refuses to replace a hook named `crew` that it did not write. Rules go in `~/.gemini/AGENTS.md`, not `GEMINI.md`, which Gemini CLI also reads. Setup detects Antigravity by `~/.gemini/antigravity/` or the `agy` command, not by `~/.gemini/` alone. See the [Antigravity hook reference](https://antigravity.google/docs/hooks/).
 Restart agents after setup. Test model-visible context in each host; a successful script run only verifies its output.
 
 Setup preserves unrelated settings, hooks, and rules. Broken JSON or Crew markers stop setup with an error.
@@ -71,7 +73,7 @@ Concurrent copies through file-sync services can conflict. Crew does not resolve
 
 `show --new` tracks each agent separately. Hooks also track sessions separately, and a new session starts from an empty cursor, so it sees the latest work.
 A `--new` read returns the newest 50 job records from other agents, then the open lessons addressed to the reader. Kept and dropped lessons are left out: a kept lesson is already in that agent's rules, and a dropped one is closed, so a keep or drop does not come back as a new record. `show` without `--new` returns the newest 50 job records and the newest 50 lessons in every status. `digest` lists that day's jobs and lessons in every status and does not move a cursor.
-Hook reads (`show --new --hook`) stay inside the host limit. Claude Code saves `additionalContext` past 10,000 characters and shows the model a short preview, so Claude and Cursor reads stay under 9,000 characters. Codex spills hook context past about 2,500 tokens by default, so a Codex read stays under 5,000 characters. Lines that do not fit are left unread, the read says how many were left out, and the next hook event continues the list. Identical copies of a line that was printed are consumed with it and are not part of that count. A hook event with nothing new prints nothing and injects no context. Cursor prints `{}` in that case. It parses hook stdout as JSON, and empty output does not parse. failClosed stays at its default of false, and setup writes only the command, so this is a parse miss on a successful hook. A manual `show --new` with nothing new still prints `No new records.`
+Hook reads (`show --new --hook`) stay inside the host limit. Claude Code saves `additionalContext` past 10,000 characters and shows the model a short preview, so Claude, Cursor and Antigravity reads stay under 9,000 characters. Codex spills hook context past about 2,500 tokens by default, so a Codex read stays under 5,000 characters. Lines that do not fit are left unread, the read says how many were left out, and the next hook event continues the list. Identical copies of a line that was printed are consumed with it and are not part of that count. A hook event with nothing new prints nothing and injects no context. Cursor prints `{}` in that case. It parses hook stdout as JSON, and empty output does not parse. failClosed stays at its default of false, and setup writes only the command, so this is a parse miss on a successful hook. A manual `show --new` with nothing new still prints `No new records.`
 Job records older than the 50-line window are counted and are not repeated in later `--new` reads. Use `digest --date` for a full day, or set `--limit`. `--date YYYY-MM-DD` narrows any read.
 Control characters are stripped, pipes are replaced inside fields, and each input field is capped at 600 characters.
 
