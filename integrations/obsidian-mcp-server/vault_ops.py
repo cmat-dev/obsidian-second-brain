@@ -1602,6 +1602,14 @@ def move_note(source: str, destination: str, *, expected_sha256: Optional[str] =
         return {"error": str(exc)}
     if dst.exists():
         return {"error": f"destination already exists: {destination}"}
+    # A destination folder that is really a note (#368). Checked before the
+    # transaction engine, which on POSIX would hit ENOTDIR with a vaguer error.
+    for parent in dst.parents:
+        if parent == vault:
+            break
+        if parent.exists() and not parent.is_dir():
+            return {"error": "could not create the destination folder: "
+                             f"{parent.relative_to(vault).as_posix()} is a file"}
     try:
         engine = _transaction_engine(vault)
         engine.target_path(vault, src.relative_to(vault).as_posix())
