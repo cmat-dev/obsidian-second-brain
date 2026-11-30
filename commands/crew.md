@@ -1,5 +1,5 @@
 ---
-description: "Share a plain-folder logbook across Claude Code, Codex, Cursor, and Grok Bot"
+description: "Share a plain-folder logbook across Claude Code, Codex, Cursor, Antigravity, and Grok Bot"
 category: meta
 argument-hint: "setup | add | lesson | show | digest | keep L1 | drop L1"
 triggers_en: ["crew setup", "set up crew", "check the crew", "crew logbook"]
@@ -31,7 +31,7 @@ Never install packages to run Crew.
 
 4. Report the configured agents. Setup detects CLI executables or config folders; `--agents claude codex cursor` selects them explicitly.
 5. Show the printed Grok Bot profile block. Its runner must reach the same folder through an existing connection or shared mount.
-6. Tell Codex users to run `/hooks` to trust Crew. Until trusted, the hooks inject nothing.
+6. Tell Codex users to run `/hooks` to trust Crew. Until trusted, the hooks inject nothing. Antigravity users can check the `crew` hook with `/hooks` (CLI) or Customizations > Hooks (app and IDE).
 7. Restart the configured agents. Record one test job, then ask each other agent what happened.
 
 Setup merges existing hook arrays and replaces only Crew's marked rules sections.
@@ -50,7 +50,7 @@ python3 "SKILL_ROOT/scripts/crew.py" add --agent codex --area side --did "Fixed 
 python3 "SKILL_ROOT/scripts/crew.py" lesson --from codex --for claude --kind gap --text "Cover empty input" --evidence "tests/test_app.py"
 ```
 
-Valid agents are `claude`, `codex`, `cursor`, and `grokbot`. Lessons can target `all`.
+Valid agents are `claude`, `codex`, `cursor`, `antigravity`, and `grokbot`. Lessons can target `all`.
 Keep secrets out of records. Use an actual file path or source URL for evidence.
 For vault storage, follow `references/ai-first-rules.md`, including its Crew record schema.
 If that reference path fails, search upward for the installed spec and say so before writing if it remains unavailable.
@@ -69,7 +69,7 @@ python3 "SKILL_ROOT/scripts/crew.py" digest --date 2026-10-17
 `--new` shows the newest 50 unread job records, then the open lessons for this reader, and says how many older job records it skipped. Kept and dropped lessons are omitted from `--new`. `show` without `--new` still lists lessons in every status, up to `--limit` lines of jobs and of lessons. Use `digest` to read a full day, or set `--limit`.
 `--session NAME` gives concurrent sessions independent read cursors. Installed hooks derive it from the host payload.
 A hook read also shows jobs that another session of the same agent logged, so two Claude Code sessions see each other's work. `add` records which session wrote a line: Claude Code's id comes from `CLAUDE_CODE_SESSION_ID`, and other hosts can pass `add --session NAME`. A session never sees its own jobs, and a line with no recorded writer stays hidden from the same agent, as before. The manual `show --new` on the default cursor and plain `show` still list other agents only.
-A hook read stays under the host limit (9,000 characters for Claude Code and Cursor, 5,000 for Codex) and prints nothing when there is nothing new, so the host injects the whole text. Cursor prints `{}` when nothing is new. It parses hook stdout as JSON, and empty output does not parse. failClosed stays at its default of false, and setup writes only the command, so this is a parse miss on a successful hook. Lines that do not fit stay unread for the next event, and the read says how many. Identical copies of a line that was printed are not included in that count.
+A hook read stays under the host limit (9,000 characters for Claude Code, Cursor and Antigravity, 5,000 for Codex) and prints nothing when there is nothing new, so the host injects the whole text. Cursor prints `{}` when nothing is new. It parses hook stdout as JSON, and empty output does not parse. failClosed stays at its default of false, and setup writes only the command, so this is a parse miss on a successful hook. Lines that do not fit stay unread for the next event, and the read says how many. Identical copies of a line that was printed are not included in that count.
 `digest` reads a day's records without moving any cursor.
 Folder precedence is `--dir`, `CREW_DIR`, saved setup, configured vault's `wiki/team/`, then `~/crew`.
 
@@ -87,7 +87,7 @@ python3 "SKILL_ROOT/scripts/crew.py" drop L2
 ```
 
 `keep` writes a marked section into the recipient's global rules file.
-Claude uses `CLAUDE.md`, Codex uses `AGENTS.md`, and Cursor uses an always-on `crew.mdc` rule.
+Claude uses `CLAUDE.md`, Codex uses `AGENTS.md`, Antigravity uses `~/.gemini/AGENTS.md`, and Cursor uses an always-on `crew.mdc` rule.
 Grok Bot receives a local profile draft; tell the user to paste the changed block into its actual profile.
 A lesson for `all` changes every rules file or none. If one file fails its check, the error names it, nothing changes, and the lesson stays open.
 `drop` preserves the evidence and marks the lesson dropped. Final decisions cannot be reversed by these commands.

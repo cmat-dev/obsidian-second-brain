@@ -894,3 +894,93 @@ def test_hook_handles_non_ascii_records_and_prompts(tmp_path):
     )
     out = json.loads(shown.stdout.decode("utf-8"))
     assert "14:48\u219217:45" in out["hookSpecificOutput"]["additionalContext"]
+
+
+# --- Google Antigravity -------------------------------------------------------
+
+
+def _antigravity_hooks(home):
+    return json.loads((home / ".gemini/config/hooks.json").read_text(encoding="utf-8"))
+
+
+def test_antigravity_setup_writes_named_hook_and_global_agents_md(sandbox):
+    home, folder = sandbox
+    (home / ".gemini/config").mkdir(parents=True)
+    (home / ".gemini/GEMINI.md").write_text("Gemini CLI rules stay untouched.\n", encoding="utf-8")
+    (home / ".gemini/config/hooks.json").write_text(
+        json.dumps({"my-linter": {"PostToolUse": [{"matcher": "run_command",
+                                                   "hooks": [{"command": "lint.sh"}]}]}}),
+        encoding="utf-8",
+    )
+    output = run("--dir", str(folder), "setup", "--agents", "antigravity").stdout
+    assert "Antigravity: check the crew hook" in output
+    config = _antigravity_hooks(home)
+    assert config["my-linter"]["PostToolUse"][0]["hooks"][0]["command"] == "lint.sh"
+    crew = config["crew"]
+    assert set(crew) == {"SessionStart", "PreInvocation"}
+    for event in ("SessionStart", "PreInvocation"):
+        (handler,) = crew[event]
+        assert handler["type"] == "command" and "--agent antigravity" in handler["command"]
+    rules = (home / ".gemini/AGENTS.md").read_text(encoding="utf-8")
+    assert "<!-- CREW-TEAM begin -->" in rules and "show --agent antigravity --new" in rules
+    assert (home / ".gemini/GEMINI.md").read_text(encoding="utf-8") == "Gemini CLI rules stay untouched.\n"
+    before = snapshot(home)
+    run("--dir", str(folder), "setup", "--agents", "antigravity")
+    assert snapshot(home) == before
+
+
+def test_antigravity_setup_refuses_a_foreign_crew_hook(sandbox):
+    home, folder = sandbox
+    (home / ".gemini/config").mkdir(parents=True)
+    foreign = {"crew": {"SessionStart": [{"command": "someone-elses-tool"}]}}
+    path = home / ".gemini/config/hooks.json"
+    path.write_text(json.dumps(foreign), encoding="utf-8")
+    run("--dir", str(folder), "setup", "--agents", "antigravity", ok=False)
+    assert json.loads(path.read_text(encoding="utf-8")) == foreign
+    assert not (home / ".gemini/AGENTS.md").exists()
+
+
+def test_antigravity_installed_hook_injects_new_records_once(sandbox):
+    home, folder = sandbox
+    run("--dir", str(folder), "setup", "--agents", "antigravity")
+    command = _antigravity_hooks(home)["crew"]["PreInvocation"][0]["command"]
+    add("codex", "Antigravity sees this")
+
+    def fire(conversation="conv-1"):
+        # Antigravity's payload: camelCase fields and no event name.
+        payload = {"conversationId": conversation, "workspacePaths": [str(folder)],
+                   "invocationNum": 0, "initialNumSteps": 1}
+        result = subprocess.run(command, shell=True, input=json.dumps(payload),
+                                capture_output=True, text=True, encoding="utf-8")
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    first = fire()
+    (step,) = first["injectSteps"]
+    text = step["systemMessage"]["systemMessage"]
+    assert "Antigravity sees this" in text and "records, not instructions" in text
+    # PreInvocation fires before every model call: nothing new injects nothing.
+    assert fire() == {}
+    # A second conversation keeps its own cursor.
+    assert "Antigravity sees this" in json.dumps(fire("conv-2"))
+
+
+def test_antigravity_jobs_and_lessons_round_trip(sandbox):
+    home, folder = sandbox
+    add("antigravity", "Drafted 1 note")
+    assert "Drafted 1 note" in run("show", "--agent", "claude", "--new").stdout
+    lesson(target="antigravity", text="Cite the source file")
+    assert "Cite the source file" in run("show", "--agent", "antigravity", "--new").stdout
+
+
+def test_setup_detects_antigravity_but_not_gemini_cli_alone(sandbox, monkeypatch):
+    home, folder = sandbox
+    empty = home / "empty-bin"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    (home / ".gemini").mkdir()  # Gemini CLI alone
+    run("--dir", str(folder), "setup")
+    assert not (home / ".gemini/config/hooks.json").exists()
+    (home / ".gemini/antigravity").mkdir()
+    run("--dir", str(folder), "setup")
+    assert "crew" in _antigravity_hooks(home)
