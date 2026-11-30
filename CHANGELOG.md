@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **One description of the maintainer everywhere: "AI Automation Engineer working on agent memory".** The README's "Who builds this" paragraph, its footers, the author credit in 171 files (`scripts/stamp_credit.py` ROLES) and `llms.txt` now use the same line as his GitHub profile, Substack and LinkedIn. The README paragraph also names the range of the work: agents, tooling, client deployments, teaching and memory research. AI answer engines see one consistent description.
 
+### Fixed
+
+- **`crew setup --agents` no longer rewrites Grok Bot's profile unless `grokbot` is named.** A scoped setup such as `--agents antigravity` used to replace the team block in `~/.config/crew/grok-profile.md` and print the stock Grok instructions, overwriting a customised profile. Setup with no `--agents` still prepares the Grok block as before.
+
 ### Added
 
 - **Crew supports Google Antigravity as a fifth agent (`antigravity`).** Setup writes a named `crew` hook to `~/.gemini/config/hooks.json` on `SessionStart` and `PreInvocation`, and the team rules to `~/.gemini/AGENTS.md` (not `GEMINI.md`, which Gemini CLI also reads). Hook reads take the session from Antigravity's `conversationId` and print an `injectSteps` system message, or `{}` when nothing is new, because injected steps stay in the conversation and `PreInvocation` fires before every model call. Setup refuses to replace a `crew` hook it did not write, and detects Antigravity by `~/.gemini/antigravity/` or `agy`, not by `~/.gemini/` alone. Lessons can target `antigravity`, and `keep` on an `all` lesson includes its rules file.
